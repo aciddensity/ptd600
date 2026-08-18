@@ -243,3 +243,13 @@ The updater accepts only this USB identity:
 - Product: Brother PT-D600
 
 The current implementation is Linux-specific.
+
+## Development transparency
+
+The code in this project was derived with the assistance of OpenAI Codex using `gpt-5.6-sol` with medium reasoning effort.
+
+This independent project is not affiliated with or endorsed by Brother Industries, Ltd. Brother and P-touch are trademarks of their respective owners.
+
+## License
+
+This project is available under the [Apache License 2.0](LICENSE).
