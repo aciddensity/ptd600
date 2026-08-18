@@ -37,12 +37,10 @@ If a kernel printer driver owns the interface, the command reports the driver na
 
 ## Clone and build
 
-Replace `<repository-url>` with the URL of this repository.
-
 ```bash
-git clone <repository-url> brother-d600-updater
+git clone git@gitea:/acid/ptd600.git brother-d600-updater
 cd brother-d600-updater
-go build -o ptd600 ./cmd/ptd600
+make build
 ```
 
 The build creates the `ptd600` executable in the project directory.
@@ -149,26 +147,27 @@ If all package components are current, the command reports a verified result wit
 Format changed Go files:
 
 ```bash
-gofmt -w path/to/changed.go
+make fmt
 ```
 
 Run the test suite:
 
 ```bash
-go test ./...
+make test
 ```
 
-Run the race detector and static checks:
+Run all tests and static checks:
 
 ```bash
-go test -race ./...
-go vet ./...
+make check
 ```
+
+The `check` target runs the standard tests, race detector, and `go vet`.
 
 Build a development executable:
 
 ```bash
-go build -o ptd600 ./cmd/ptd600
+make build
 ```
 
 The USB tests use scripted connections and do not write to a physical printer. The `-inspect` and `-simulate` operations also do not open USB.
