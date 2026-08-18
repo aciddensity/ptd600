@@ -19,11 +19,83 @@ type Device interface {
 	Reconnect(context.Context) error
 }
 
+type FinalizeDevice interface {
+	Connect(context.Context) error
+	Status(context.Context) (ptouch.Status, error)
+	Inventory(context.Context) (ptouch.FileList, error)
+	ChangeMode(context.Context) error
+	Restart(context.Context) error
+	Reconnect(context.Context) error
+}
+
 type Report struct {
 	Plan      updates.Plan      `json:"plan"`
 	Transfers []transfer.Result `json:"transfers"`
 	Restarted bool              `json:"restarted"`
 	Verified  bool              `json:"verified"`
+}
+
+type FinalizationReport struct {
+	Components []string `json:"components"`
+	Restarted  bool     `json:"restarted"`
+	Verified   bool     `json:"verified"`
+}
+
+func Finalize(ctx context.Context, device FinalizeDevice, updatePackage updates.Package) (FinalizationReport, error) {
+	report := FinalizationReport{}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	expectedByTarget := make(map[string]updates.Image)
+	for _, archive := range updatePackage.PDZ {
+		for _, image := range archive.Images {
+			if _, exists := expectedByTarget[image.TargetCode]; exists {
+				return report, fmt.Errorf("package contains duplicate target code %s", image.TargetCode)
+			}
+			expectedByTarget[image.TargetCode] = image
+			report.Components = append(report.Components, image.Component)
+		}
+	}
+	if len(expectedByTarget) == 0 {
+		return report, fmt.Errorf("package contains no firmware images")
+	}
+	if err := device.Connect(ctx); err != nil {
+		return report, fmt.Errorf("connect to completed transfer: %w", err)
+	}
+	if err := device.ChangeMode(ctx); err != nil {
+		return report, fmt.Errorf("change printer mode: %w", err)
+	}
+	if err := device.Restart(ctx); err != nil {
+		return report, fmt.Errorf("restart printer: %w", err)
+	}
+	report.Restarted = true
+	if err := device.Reconnect(ctx); err != nil {
+		return report, fmt.Errorf("reconnect after restart: %w", err)
+	}
+	status, err := device.Status(ctx)
+	if err != nil {
+		return report, fmt.Errorf("read post-update status: %w", err)
+	}
+	if err := validateDeviceStatus(status); err != nil {
+		return report, fmt.Errorf("validate post-update status: %w", err)
+	}
+	inventory, err := device.Inventory(ctx)
+	if err != nil {
+		return report, fmt.Errorf("read post-update inventory: %w", err)
+	}
+	installedByTarget := make(map[string]string)
+	for _, record := range inventory.Records {
+		if record.Descriptor != nil {
+			installedByTarget[record.Descriptor.TargetCode] = record.Descriptor.HeaderSHA256
+		}
+	}
+	for target, image := range expectedByTarget {
+		if installedByTarget[target] != image.HeaderSHA256 {
+			return report, fmt.Errorf("post-update descriptor for %s does not match the package", image.Component)
+		}
+	}
+	report.Verified = true
+	return report, nil
 }
 
 func Run(ctx context.Context, device Device, updatePackage updates.Package) (Report, error) {
@@ -98,9 +170,6 @@ func Run(ctx context.Context, device Device, updatePackage updates.Package) (Rep
 	report.Restarted = true
 	if err := device.Reconnect(ctx); err != nil {
 		return report, fmt.Errorf("reconnect after restart: %w", err)
-	}
-	if err := device.Initialize(ctx); err != nil {
-		return report, fmt.Errorf("reinitialize after restart: %w", err)
 	}
 	status, err = device.Status(ctx)
 	if err != nil {

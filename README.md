@@ -35,7 +35,7 @@ See [PT-D600 Firmware Update Protocol](docs/protocol.md) for the command sequenc
 
 The updater claims USB interface 0 for the complete update session. Stop active print jobs before you use the updater.
 
-If a kernel printer driver owns the interface, the command reports the driver name. Release that driver before you try the command again.
+If `usblp` owns the interface, the updater temporarily disconnects that driver. The updater reconnects `usblp` when the command ends or fails. The updater does not disconnect an unexpected driver.
 
 ## Clone and build
 
@@ -60,6 +60,41 @@ Read the status of a specified printer:
 ```bash
 sudo ./ptd600 -serial 000M6Z291871 -timeout 2s
 ```
+
+Probe the initialization and status response in Transfer mode:
+
+```bash
+sudo ./ptd600 \
+  -transfer-probe \
+  -serial 000M6Z291871 \
+  -timeout 2s
+```
+
+This probe sends only `ESC i F I` and `ESC i F S`. It sends both commands before it reads and validates one status reply. It does not request inventory or send firmware data.
+
+Read one queued status without sending a command:
+
+```bash
+sudo ./ptd600 \
+  -pending-status \
+  -pending-timeout 60s \
+  -serial 000M6Z291871
+```
+
+Use this diagnostic command after a final transfer-status timeout. It performs one bulk IN read and does not send USB data.
+
+If the pending status is an accepted completion acknowledgement, finalize the completed transfer without resending firmware:
+
+```bash
+sudo ./ptd600 \
+  -finalize-update pfted600w104us.zip \
+  -serial 000M6Z291871 \
+  -confirm-update 000M6Z291871 \
+  -timeout 10s \
+  -reconnect-timeout 45s
+```
+
+This recovery command sends the mode-change and restart commands. It reconnects by serial number and verifies the installed descriptors against the package. It does not send a firmware descriptor or payload.
 
 Read the installed component inventory:
 
@@ -115,6 +150,23 @@ Use `-batch-length` to change the simulated number of bytes requested by each pr
 Run the plan and simulation before the first live update. Use the same package for all three operations.
 
 The live update requires `-serial`. It also requires the same value in `-confirm-update`. These options prevent an update to an unspecified printer.
+
+### Start the printer in Transfer mode
+
+The printer must be in Transfer mode before an update. The updater cannot start this mode through USB.
+
+1. Turn the printer off.
+2. Disconnect the USB cable from the printer.
+3. Press and hold the **Preview** key.
+4. While you hold the **Preview** key, press and hold the **Power** key.
+5. When the printer starts in Transfer mode, release the keys.
+6. Connect the USB cable.
+
+Brother specifies this procedure in its [PT-D600 firmware-update instructions](https://support.brother.com/g/b/sp/faqend.aspx?c=as_ot&faqid=faqp00100594_000&ftype3=100173&lang=en&prod=d600eas).
+
+The USB product ID and the normal status response do not identify Transfer mode. Make sure that the printer display shows Transfer mode. The updater also requires the initialization reply that the printer sends only in Transfer mode.
+
+> CAUTION: Do not start an update in the normal label-editing mode. The printer does not accept the firmware descriptor in that mode.
 
 Update the main firmware:
 

@@ -24,6 +24,11 @@ type mockDevice struct {
 	transferredComponents []string
 }
 
+func (d *mockDevice) Connect(context.Context) error {
+	d.events = append(d.events, "connect")
+	return nil
+}
+
 func (d *mockDevice) Initialize(context.Context) error {
 	d.events = append(d.events, "initialize")
 	return nil
@@ -131,10 +136,30 @@ func TestRunUpdatesRestartsAndVerifies(t *testing.T) {
 		"initialize", "status", "inventory",
 		"transfer:begin", "transfer:descriptor",
 		"change-mode", "restart", "reconnect",
-		"initialize", "status", "inventory",
+		"status", "inventory",
 	}
 	if !reflect.DeepEqual(device.events, wantEvents) {
 		t.Fatalf("events = %v; want %v", device.events, wantEvents)
+	}
+}
+
+func TestFinalizeCompletedTransferRestartsAndVerifiesWithoutPayload(t *testing.T) {
+	image := testImage(t, "FP-MAIN", "V0104ALL_USA", []byte{0, 0, 6}, 700)
+	device := &mockDevice{inventories: []ptouch.FileList{testInventory(image.Header)}}
+
+	report, err := Finalize(context.Background(), device, testPackage(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Restarted || !report.Verified || !reflect.DeepEqual(report.Components, []string{"FP-MAIN"}) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	wantEvents := []string{"connect", "change-mode", "restart", "reconnect", "status", "inventory"}
+	if !reflect.DeepEqual(device.events, wantEvents) {
+		t.Fatalf("events = %v; want %v", device.events, wantEvents)
+	}
+	if len(device.transferredComponents) != 0 || device.bytesReceived != 0 {
+		t.Fatal("finalization sent firmware payload")
 	}
 }
 

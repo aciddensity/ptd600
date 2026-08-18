@@ -4,6 +4,7 @@ package usbfs
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -12,9 +13,36 @@ import (
 
 type protocolConnection interface {
 	writeExact([]byte, time.Duration) error
-	readExact([]byte, time.Duration) error
 	bulk(uint32, []byte, time.Duration) (int, error)
 	close()
+}
+
+func readStatus(connection protocolConnection, timeout time.Duration) ([]byte, error) {
+	if timeout <= 0 {
+		return nil, fmt.Errorf("USB read timeout must be positive")
+	}
+	deadline := time.Now().Add(timeout)
+	packet := make([]byte, 64)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("USB status read timed out")
+		}
+		packetLength, err := connection.bulk(BulkInEndpoint, packet, remaining)
+		if err != nil {
+			return nil, err
+		}
+		if packetLength == 0 {
+			continue
+		}
+		if packetLength < 0 || packetLength > len(packet) {
+			return nil, fmt.Errorf("USB status read returned invalid packet length %d", packetLength)
+		}
+		if packetLength != ptouch.StatusLength {
+			return nil, fmt.Errorf("USB status packet is %d bytes; want %d: %s", packetLength, ptouch.StatusLength, hex.EncodeToString(packet[:packetLength]))
+		}
+		return packet[:packetLength], nil
+	}
 }
 
 // Updater owns a claimed PT-D600 interface for the complete update session.
@@ -58,21 +86,55 @@ func (u *Updater) Close() {
 	}
 }
 
-func (u *Updater) Initialize(ctx context.Context) error {
+func (u *Updater) Connect(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if u.connection != nil {
+		return nil
+	}
+	connection, err := u.openDevice(u.device)
+	if err != nil {
+		return err
+	}
+	u.connection = connection
+	return nil
+}
+
+func (u *Updater) Initialize(ctx context.Context) error {
+	_, err := u.initialize(ctx)
+	return err
+}
+
+func (u *Updater) initialize(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if u.connection == nil {
 		connection, err := u.openDevice(u.device)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		u.connection = connection
 	}
 	if err := u.connection.writeExact([]byte{0x1b, 'i', 'F', 'I'}, u.timeout); err != nil {
-		return fmt.Errorf("write initialize command: %w", err)
+		return nil, fmt.Errorf("write initialize command: %w", err)
 	}
-	return nil
+	if err := u.connection.writeExact([]byte{0x1b, 'i', 'F', 'S'}, u.timeout); err != nil {
+		return nil, fmt.Errorf("write initialization status request: %w", err)
+	}
+	response, err := readStatus(u.connection, u.timeout)
+	if err != nil {
+		return nil, fmt.Errorf("read initialization status: %w; start the printer in Transfer mode", err)
+	}
+	status, err := ptouch.ParseStatus(response)
+	if err != nil {
+		return nil, fmt.Errorf("parse initialization status: %w", err)
+	}
+	if !status.HeaderValid || !status.PTD600Identity || status.StatusType != 0 {
+		return nil, fmt.Errorf("initialization status is not a PT-D600 status reply")
+	}
+	return response, nil
 }
 
 func (u *Updater) Status(ctx context.Context) (ptouch.Status, error) {
@@ -85,8 +147,8 @@ func (u *Updater) Status(ctx context.Context) (ptouch.Status, error) {
 	if err := u.connection.writeExact([]byte{0x1b, 'i', 'F', 'S'}, u.timeout); err != nil {
 		return ptouch.Status{}, fmt.Errorf("write status request: %w", err)
 	}
-	response := make([]byte, ptouch.StatusLength)
-	if err := u.connection.readExact(response, u.timeout); err != nil {
+	response, err := readStatus(u.connection, u.timeout)
+	if err != nil {
 		return ptouch.Status{}, fmt.Errorf("read status: %w", err)
 	}
 	status, err := ptouch.ParseStatus(response)
@@ -94,6 +156,31 @@ func (u *Updater) Status(ctx context.Context) (ptouch.Status, error) {
 		return ptouch.Status{}, err
 	}
 	return status, nil
+}
+
+func (u *Updater) ProbeTransferStatus(ctx context.Context) ([]byte, error) {
+	return u.initialize(ctx)
+}
+
+func (u *Updater) PendingStatus(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 || timeout > 2*time.Minute {
+		return nil, fmt.Errorf("pending-status timeout %s is outside the permitted range (0, 2m]", timeout)
+	}
+	if u.connection == nil {
+		connection, err := u.openDevice(u.device)
+		if err != nil {
+			return nil, err
+		}
+		u.connection = connection
+	}
+	response, err := readStatus(u.connection, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("read pending status without sending a command: %w", err)
+	}
+	return response, nil
 }
 
 func (u *Updater) Inventory(ctx context.Context) (ptouch.FileList, error) {
@@ -128,11 +215,7 @@ func (u *Updater) ReadStatus() ([]byte, error) {
 	if u.connection == nil {
 		return nil, fmt.Errorf("USB interface is not connected")
 	}
-	response := make([]byte, ptouch.StatusLength)
-	if err := u.connection.readExact(response, u.timeout); err != nil {
-		return nil, err
-	}
-	return response, nil
+	return readStatus(u.connection, u.timeout)
 }
 
 func (u *Updater) ChangeMode(ctx context.Context) error {
@@ -145,8 +228,8 @@ func (u *Updater) ChangeMode(ctx context.Context) error {
 	if err := u.connection.writeExact([]byte{0x1b, 'i', 'F', 'M'}, u.timeout); err != nil {
 		return fmt.Errorf("write mode-change command: %w", err)
 	}
-	response := make([]byte, ptouch.StatusLength)
-	if err := u.connection.readExact(response, u.timeout); err != nil {
+	response, err := readStatus(u.connection, u.timeout)
+	if err != nil {
 		return fmt.Errorf("read mode-change acknowledgement: %w", err)
 	}
 	status, err := ptouch.ParseStatus(response)

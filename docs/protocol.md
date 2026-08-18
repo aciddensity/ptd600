@@ -42,26 +42,71 @@ The PT-D600 uses one USB printer interface.
 | Bulk IN endpoint    | `0x81`   |
 | Maximum packet size | 64 bytes |
 
-The device is self-powered. The Linux updater claims interface 0 for each complete update session.
+The device is self-powered. The Linux updater claims interface 0 for each complete update session. If `usblp` owns the interface, the updater disconnects it before the claim. The updater releases the interface and reconnects `usblp` during cleanup.
+
+### Transfer-mode prerequisite
+
+The PT-D600 must be in Transfer mode before an image transfer. No known USB command starts this mode.
+
+Use this procedure:
+
+1. Turn the printer off.
+2. Disconnect the USB cable from the printer.
+3. Press and hold the **Preview** key.
+4. While you hold the **Preview** key, press and hold the **Power** key.
+5. When the printer starts in Transfer mode, release the keys.
+6. Connect the USB cable.
+
+Brother specifies this procedure in its [PT-D600 firmware-update instructions](https://support.brother.com/g/b/sp/faqend.aspx?c=as_ot&faqid=faqp00100594_000&ftype3=100173&lang=en&prod=d600eas).
+
+Transfer mode uses the same USB identity, `04f9:2074`, as the normal mode. Both modes also return the same observed status response to `ESC i F S`. Thus, the USB descriptor and the status command do not identify Transfer mode.
+
+In Transfer mode, the updater sends `ESC i F I` and `ESC i F S` before it reads. The printer then returns one 32-byte status reply. Waiting for a reply before `ESC i F S` causes a timeout. A second read also causes a timeout.
+
+In normal mode, the printer accepts `ESC i F D` and the 128-byte descriptor. It then returns a zero-length IN packet and does not return the 32-byte transfer status. No payload bytes are sent after this failure.
 
 ## File-transfer commands
 
 The following commands are confirmed by `TRDRV.dll` and the Go simulations.
 
-| Operation                  | ASCII form     | Bytes            | Response                     |
-| -------------------------- | -------------- | ---------------- | ---------------------------- |
-| Initialize transfer driver | `ESC i F I`    | `1b 69 46 49`    | None                         |
-| Request status             | `ESC i F S`    | `1b 69 46 53`    | 32-byte status               |
-| Request extended inventory | `ESC i F l 00` | `1b 69 46 6c 00` | Count and descriptor records |
-| Begin image download       | `ESC i F D`    | `1b 69 46 44`    | Send a descriptor next       |
-| Change mode                | `ESC i F M`    | `1b 69 46 4d`    | 32-byte acknowledgement      |
-| Restart                    | `ESC i F m`    | `1b 69 46 6d`    | None                         |
+| Operation                  | ASCII form     | Bytes            | Response                        |
+| -------------------------- | -------------- | ---------------- | ------------------------------- |
+| Initialize transfer driver | `ESC i F I`    | `1b 69 46 49`    | Send `ESC i F S` before reading |
+| Request status             | `ESC i F S`    | `1b 69 46 53`    | 32-byte status                  |
+| Request extended inventory | `ESC i F l 00` | `1b 69 46 6c 00` | Count and descriptor records    |
+| Begin image download       | `ESC i F D`    | `1b 69 46 44`    | Send a descriptor next          |
+| Change mode                | `ESC i F M`    | `1b 69 46 4d`    | 32-byte acknowledgement         |
+| Restart                    | `ESC i F m`    | `1b 69 46 6d`    | None                            |
 
 Uppercase and lowercase command bytes are significant.
+
+### Transfer-status probe
+
+Use `-transfer-probe` to inspect the response after the initialization and status commands. The probe consumes, validates, and reports the reply.
+
+The probe sends only these commands:
+
+1. Send `ESC i F I`.
+2. Send `ESC i F S`.
+3. Read and validate the 32-byte reply.
+4. Report the reply.
+5. Close the USB connection.
+
+The probe does not request inventory. It does not send `ESC i F D`, a PD3 descriptor, or payload data.
+
+### Pending-status probe
+
+Use `-pending-status` after a final transfer-status timeout. This probe reads one queued status packet without sending a USB command. Use `-pending-timeout` to set the read timeout. The permitted maximum is two minutes.
+
+This probe can determine if the printer queued a completion status after the updater closed the previous USB connection.
+
+If the probe returns an accepted completion acknowledgement, use `-finalize-update` with the same package. This recovery command sends `ESC i F M` and reads its acknowledgement. It then sends `ESC i F m`, reconnects by serial number, and verifies the installed descriptors. It does not send the download command, a descriptor, or payload data.
 
 ### Extended inventory
 
 The inventory response starts with a little-endian 16-bit record count. The records start immediately after the count.
+
+The printer can return a zero-length USB packet before the inventory response. The updater ignores this packet and continues to read within the original timeout.
 
 Each record is a 128-byte PD3 descriptor. The first USB packet can contain the count and the first 62 descriptor bytes.
 
@@ -90,11 +135,15 @@ The original updater sends the mode-change command after all selected images tra
 
 The updater then sends the restart command without reading a response. The USB device disconnects and returns with a new device address.
 
-The Go updater finds the new device by serial number. It reads the inventory again and compares each installed descriptor with the package descriptor.
+The Go updater finds the new device by serial number. The printer is then in normal mode, so the updater does not send `ESC i F I` again. It reads the status and inventory, and then it compares each installed descriptor with the package descriptor.
 
 ## Status response
 
 The status response has a 32-byte base section. Multi-byte phase values are big-endian. The firmware requested-byte value is little-endian.
+
+On Linux, each status read supplies a 64-byte receive buffer to `usbfs`. The observed result is still exactly 32 bytes. A 32-byte receive buffer can cause `EOVERFLOW` in Transfer mode, even when the printer returns a 32-byte status. The updater rejects a nonzero result that is not exactly 32 bytes.
+
+The updater ignores a zero-length IN packet and reads again within the original timeout. This action does not send more data to the printer.
 
 | Offset | Size | Name                  | Interpretation                                                               |
 | -----: | ---: | --------------------- | ---------------------------------------------------------------------------- |

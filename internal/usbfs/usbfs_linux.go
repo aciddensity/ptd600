@@ -24,6 +24,9 @@ const (
 	usbdevfsBulkNR    = uintptr(2)
 	usbdevfsClaimNR   = uintptr(15)
 	usbdevfsReleaseNR = uintptr(16)
+	usbdevfsIoctlNR   = uintptr(18)
+	usbdevfsConnectNR = uintptr(23)
+	usbdevfsDetachNR  = uintptr(27)
 	iocRead           = uintptr(2)
 	iocWrite          = uintptr(1)
 	maxBulkReadLength = 16 << 10
@@ -45,9 +48,25 @@ type bulkTransfer struct {
 	Data     unsafe.Pointer
 }
 
+type disconnectClaim struct {
+	Interface uint32
+	Flags     uint32
+	Driver    [256]byte
+}
+
+type interfaceIoctl struct {
+	Interface int32
+	Command   int32
+	Data      unsafe.Pointer
+}
+
+type ioctlFunc func(uintptr, unsafe.Pointer) syscall.Errno
+
 type connection struct {
-	file            *os.File
-	interfaceNumber uint32
+	file                 *os.File
+	interfaceNumber      uint32
+	detachedKernelDriver bool
+	ioctl                ioctlFunc
 }
 
 func FindDevices() ([]Device, error) {
@@ -116,8 +135,8 @@ func (d Device) ReadStatus(timeout time.Duration) ([]byte, error) {
 		return nil, fmt.Errorf("write status request: %w", err)
 	}
 
-	response := make([]byte, 32)
-	if err := connection.readExact(response, timeout); err != nil {
+	response, err := readStatus(connection, timeout)
+	if err != nil {
 		return nil, fmt.Errorf("read status: %w", err)
 	}
 
@@ -146,10 +165,22 @@ func (d Device) ReadExtendedFileList(timeout time.Duration, maximumRecords int) 
 }
 
 func readExtendedFileList(connection protocolConnection, timeout time.Duration, maximumRecords int) (int, []byte, error) {
+	if timeout <= 0 {
+		return 0, nil, fmt.Errorf("USB read timeout must be positive")
+	}
+	deadline := time.Now().Add(timeout)
 	firstPacket := make([]byte, 64)
-	firstPacketLength, err := connection.bulk(BulkInEndpoint, firstPacket, timeout)
-	if err != nil {
-		return 0, nil, fmt.Errorf("read extended file-list first packet: %w", err)
+	firstPacketLength := 0
+	for firstPacketLength == 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, nil, fmt.Errorf("extended file-list read timed out before the first packet")
+		}
+		var err error
+		firstPacketLength, err = connection.bulk(BulkInEndpoint, firstPacket, remaining)
+		if err != nil {
+			return 0, nil, fmt.Errorf("read extended file-list first packet: %w", err)
+		}
 	}
 	if firstPacketLength < 2 {
 		return 0, nil, fmt.Errorf("extended file-list first packet is %d bytes; need at least 2", firstPacketLength)
@@ -171,7 +202,7 @@ func readExtendedFileList(connection protocolConnection, timeout time.Duration, 
 		return 0, nil, fmt.Errorf("first packet contains %d record bytes; expected %d total", initialDataLength, len(data))
 	}
 	copy(data, firstPacket[2:firstPacketLength])
-	if err := connection.readExact(data[initialDataLength:], timeout); err != nil {
+	if err := readExact(connection, data[initialDataLength:], time.Until(deadline)); err != nil {
 		return 0, nil, fmt.Errorf("read %d extended file-list records: %w", count, err)
 	}
 	return count, data, nil
@@ -185,21 +216,52 @@ func (d Device) open() (*connection, error) {
 	}
 
 	interfaceNumber := InterfaceNumber
-	claimRequest := (iocRead << 30) | (unsafe.Sizeof(interfaceNumber) << 16) | (usbdevfsType << 8) | usbdevfsClaimNR
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), claimRequest, uintptr(unsafe.Pointer(&interfaceNumber)))
-	if errno != 0 {
+	ioctl := func(request uintptr, argument unsafe.Pointer) syscall.Errno {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), request, uintptr(argument))
+		return errno
+	}
+	detachedKernelDriver, err := claimInterface(interfaceNumber, ioctl)
+	if err != nil {
 		file.Close()
-		if errors.Is(errno, syscall.EBUSY) {
+		if errors.Is(err, syscall.EBUSY) {
 			return nil, fmt.Errorf("claim interface 0: it is in use by %q; stop print jobs and unbind that driver first", d.Driver)
 		}
-		return nil, fmt.Errorf("claim interface 0: %w", errno)
+		return nil, fmt.Errorf("claim interface 0: %w", err)
 	}
-	return &connection{file: file, interfaceNumber: interfaceNumber}, nil
+	return &connection{
+		file:                 file,
+		interfaceNumber:      interfaceNumber,
+		detachedKernelDriver: detachedKernelDriver,
+		ioctl:                ioctl,
+	}, nil
+}
+
+func claimInterface(interfaceNumber uint32, ioctl ioctlFunc) (bool, error) {
+	claimRequest := (iocRead << 30) | (unsafe.Sizeof(interfaceNumber) << 16) | (usbdevfsType << 8) | usbdevfsClaimNR
+	if errno := ioctl(claimRequest, unsafe.Pointer(&interfaceNumber)); errno == 0 {
+		return false, nil
+	} else if !errors.Is(errno, syscall.EBUSY) {
+		return false, errno
+	}
+
+	detach := disconnectClaim{Interface: interfaceNumber, Flags: 1}
+	copy(detach.Driver[:], "usblp")
+	detachRequest := (iocRead << 30) | (unsafe.Sizeof(detach) << 16) | (usbdevfsType << 8) | usbdevfsDetachNR
+	if errno := ioctl(detachRequest, unsafe.Pointer(&detach)); errno != 0 {
+		return false, errno
+	}
+	return true, nil
 }
 
 func (c *connection) close() {
 	releaseRequest := (iocRead << 30) | (unsafe.Sizeof(c.interfaceNumber) << 16) | (usbdevfsType << 8) | usbdevfsReleaseNR
-	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, c.file.Fd(), releaseRequest, uintptr(unsafe.Pointer(&c.interfaceNumber)))
+	_ = c.ioctl(releaseRequest, unsafe.Pointer(&c.interfaceNumber))
+	if c.detachedKernelDriver {
+		connectCommand := int32((usbdevfsType << 8) | usbdevfsConnectNR)
+		connect := interfaceIoctl{Interface: int32(c.interfaceNumber), Command: connectCommand}
+		connectRequest := ((iocRead | iocWrite) << 30) | (unsafe.Sizeof(connect) << 16) | (usbdevfsType << 8) | usbdevfsIoctlNR
+		_ = c.ioctl(connectRequest, unsafe.Pointer(&connect))
+	}
 	_ = c.file.Close()
 }
 
@@ -214,18 +276,26 @@ func (c *connection) writeExact(data []byte, timeout time.Duration) error {
 	return nil
 }
 
-func (c *connection) readExact(data []byte, timeout time.Duration) error {
+func readExact(connection protocolConnection, data []byte, timeout time.Duration) error {
+	if timeout <= 0 {
+		return fmt.Errorf("USB read timeout must be positive")
+	}
+	deadline := time.Now().Add(timeout)
 	for offset := 0; offset < len(data); {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("USB read timed out after %d of %d bytes", offset, len(data))
+		}
 		end := len(data)
 		if end-offset > maxBulkReadLength {
 			end = offset + maxBulkReadLength
 		}
-		transferred, err := c.bulk(BulkInEndpoint, data[offset:end], timeout)
+		transferred, err := connection.bulk(BulkInEndpoint, data[offset:end], remaining)
 		if err != nil {
 			return err
 		}
 		if transferred == 0 {
-			return fmt.Errorf("USB read returned no data after %d of %d bytes", offset, len(data))
+			continue
 		}
 		offset += transferred
 	}
@@ -233,10 +303,14 @@ func (c *connection) readExact(data []byte, timeout time.Duration) error {
 }
 
 func (c *connection) bulk(endpoint uint32, data []byte, timeout time.Duration) (int, error) {
+	timeoutMilliseconds := timeout / time.Millisecond
+	if timeoutMilliseconds < 1 {
+		timeoutMilliseconds = 1
+	}
 	transfer := bulkTransfer{
 		Endpoint: endpoint,
 		Length:   uint32(len(data)),
-		Timeout:  uint32(timeout / time.Millisecond),
+		Timeout:  uint32(timeoutMilliseconds),
 		Data:     unsafe.Pointer(&data[0]),
 	}
 	request := ((iocRead | iocWrite) << 30) | (unsafe.Sizeof(transfer) << 16) | (usbdevfsType << 8) | usbdevfsBulkNR
