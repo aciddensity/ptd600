@@ -21,6 +21,8 @@ The repository includes these Brother update packages:
 - `pfted600w104us.zip`: FP-MAIN firmware version `V0104ALL_USA`.
 - `pcted600w101us.zip`: FP-FONT and FP-COLOR version `V0101ALL_USA`.
 
+See [PT-D600 Firmware Update Protocol](docs/protocol.md) for the command sequence, byte layouts, and reverse-engineering evidence.
+
 > [!CAUTION]
 > Keep the printer connected to power and USB during a live update. An interruption can cause an incomplete update.
 
