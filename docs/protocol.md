@@ -127,6 +127,12 @@ The image transfer sequence is:
 
 Status type `0x01` is required during transfer. A zero requested length before completion is a transfer failure.
 
+The printer can re-enumerate before the host receives the final status. The updater repeats bounded reads on the current connection while the printer remains at the same USB address. This behavior keeps the interface claimed during slow flash programming. If the printer disappears or changes address, the updater closes the old connection and finds the same serial number again. It reads the queued completion status from the new connection without sending a command. The `-completion-timeout` option limits the complete recovery operation.
+
+If the USB address changes after the final status, the mode-change command can encounter a stale connection. The updater finds the same serial number, opens the current device, and retries the mode-change command once.
+
+During the first physical V1.04 update, the printer accepted all 5,767,040 payload bytes in approximately seven minutes. The final read timed out after two seconds on USB device address 16. The printer then appeared at address 17 and remained in Transfer mode. A no-command read on address 17 returned status type `0x01`, zero requested bytes, and no errors. The recovery finalization sent the mode-change and restart commands, and the post-restart inventory matched the V1.04 descriptor.
+
 A zero chunk length is an abort frame. It is not a successful end marker.
 
 ### Finalization

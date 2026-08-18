@@ -117,6 +117,11 @@ func (d *mockDevice) ReadStatus() ([]byte, error) {
 	return status, nil
 }
 
+func (d *mockDevice) ReadCompletionStatus(context.Context) ([]byte, error) {
+	d.events = append(d.events, "completion-status")
+	return d.ReadStatus()
+}
+
 func TestRunUpdatesRestartsAndVerifies(t *testing.T) {
 	installed := testHeader(t, "FP-MAIN", "V0102ALL_USA", []byte{0, 0, 6}, 700)
 	image := testImage(t, "FP-MAIN", "V0104ALL_USA", []byte{0, 0, 6}, 700)
@@ -125,7 +130,7 @@ func TestRunUpdatesRestartsAndVerifies(t *testing.T) {
 		testInventory(image.Header),
 	}}
 
-	report, err := Run(context.Background(), device, testPackage(image))
+	report, err := Run(context.Background(), device, testPackage(image), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +140,7 @@ func TestRunUpdatesRestartsAndVerifies(t *testing.T) {
 	wantEvents := []string{
 		"initialize", "status", "inventory",
 		"transfer:begin", "transfer:descriptor",
+		"completion-status",
 		"change-mode", "restart", "reconnect",
 		"status", "inventory",
 	}
@@ -173,7 +179,7 @@ func TestRunTransfersMultipleImagesInPackageOrderAndFinalizesOnce(t *testing.T) 
 		testInventory(font.Header, color.Header),
 	}}
 
-	report, err := Run(context.Background(), device, testPackage(font, color))
+	report, err := Run(context.Background(), device, testPackage(font, color), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +209,7 @@ func TestRunSkipsCurrentComponentWithoutRestart(t *testing.T) {
 	image := testImage(t, "FP-FONT", "V0101ALL_USA", []byte{0, 0, 3}, 100)
 	device := &mockDevice{inventories: []ptouch.FileList{testInventory(image.Header)}}
 
-	report, err := Run(context.Background(), device, testPackage(image))
+	report, err := Run(context.Background(), device, testPackage(image), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +230,7 @@ func TestRunDoesNotFinalizeFailedTransfer(t *testing.T) {
 		rejectTransfer: true,
 	}
 
-	report, err := Run(context.Background(), device, testPackage(image))
+	report, err := Run(context.Background(), device, testPackage(image), nil)
 	if err == nil {
 		t.Fatal("expected a transfer error")
 	}
@@ -246,7 +252,7 @@ func TestRunReportsPostUpdateMismatch(t *testing.T) {
 		testInventory(installed),
 	}}
 
-	report, err := Run(context.Background(), device, testPackage(image))
+	report, err := Run(context.Background(), device, testPackage(image), nil)
 	if err == nil {
 		t.Fatal("expected a post-update verification error")
 	}
@@ -259,7 +265,7 @@ func TestRunRefusesMissingInstalledComponent(t *testing.T) {
 	image := testImage(t, "FP-MAIN", "V0104ALL_USA", []byte{0, 0, 6}, 100)
 	device := &mockDevice{inventories: []ptouch.FileList{{}}}
 
-	report, err := Run(context.Background(), device, testPackage(image))
+	report, err := Run(context.Background(), device, testPackage(image), nil)
 	if err == nil {
 		t.Fatal("expected a non-actionable plan error")
 	}

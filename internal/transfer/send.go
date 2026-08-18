@@ -14,6 +14,13 @@ const MaxChunkLength = 0x200
 type Transport interface {
 	WriteFrame([]byte) error
 	ReadStatus() ([]byte, error)
+	ReadCompletionStatus(context.Context) ([]byte, error)
+}
+
+type Progress struct {
+	Component string
+	BytesSent int
+	Total     int
 }
 
 type Result struct {
@@ -24,7 +31,7 @@ type Result struct {
 	StatusesRead int
 }
 
-func Send(ctx context.Context, transport Transport, descriptor, payload []byte) (Result, error) {
+func Send(ctx context.Context, transport Transport, descriptor, payload []byte, progress func(Progress)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -72,6 +79,12 @@ func Send(ctx context.Context, transport Transport, descriptor, payload []byte) 
 		if status.StatusType != 1 {
 			return result, fmt.Errorf("transfer status type is %d; want 1", status.StatusType)
 		}
+		if status.ErrorInformation1 != 0 || status.ErrorInformation2 != 0 {
+			return result, fmt.Errorf("transfer status reports printer errors: %s", status.ErrorDescription)
+		}
+		if progress != nil && result.BytesSent > 0 {
+			progress(Progress{Component: result.Component, BytesSent: result.BytesSent, Total: len(payload)})
+		}
 		if result.BytesSent == len(payload) {
 			return result, nil
 		}
@@ -108,7 +121,11 @@ func Send(ctx context.Context, transport Transport, descriptor, payload []byte) 
 			requested -= chunkLength
 		}
 
-		statusData, err = transport.ReadStatus()
+		if result.BytesSent == len(payload) {
+			statusData, err = transport.ReadCompletionStatus(ctx)
+		} else {
+			statusData, err = transport.ReadStatus()
+		}
 		if err != nil {
 			return result, fmt.Errorf("read transfer status after %d bytes: %w", result.BytesSent, err)
 		}

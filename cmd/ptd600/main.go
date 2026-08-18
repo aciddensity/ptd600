@@ -89,6 +89,7 @@ func main() {
 	finalizePath := flag.String("finalize-update", "", "finalize and verify a previously completed transfer without resending firmware")
 	updateConfirmation := flag.String("confirm-update", "", "confirm a live update by repeating the selected serial number")
 	batchLength := flag.Int("batch-length", 64<<10, "simulated bytes requested per printer status")
+	completionTimeout := flag.Duration("completion-timeout", 2*time.Minute, "maximum time to recover the final transfer acknowledgement")
 	reconnectTimeout := flag.Duration("reconnect-timeout", 30*time.Second, "maximum time to wait for the printer after restart")
 	flag.Parse()
 	if *updatePath != "" {
@@ -190,8 +191,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error: multiple PT-D600 devices found; select one with -serial")
 		os.Exit(1)
 	}
+	updaterOptions := usbfs.UpdaterOptions{
+		Timeout:           *timeout,
+		CompletionTimeout: *completionTimeout,
+		ReconnectTimeout:  *reconnectTimeout,
+	}
 	if *pendingStatus {
-		updater, err := usbfs.NewUpdater(devices[0], *timeout, *reconnectTimeout)
+		updater, err := usbfs.NewUpdater(devices[0], updaterOptions)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -220,7 +226,7 @@ func main() {
 		return
 	}
 	if *transferProbe {
-		updater, err := usbfs.NewUpdater(devices[0], *timeout, *reconnectTimeout)
+		updater, err := usbfs.NewUpdater(devices[0], updaterOptions)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -248,7 +254,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
 		}
-		updater, err := usbfs.NewUpdater(devices[0], *timeout, *reconnectTimeout)
+		updater, err := usbfs.NewUpdater(devices[0], updaterOptions)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -279,7 +285,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
 		}
-		updater, err := usbfs.NewUpdater(devices[0], *timeout, *reconnectTimeout)
+		updater, err := usbfs.NewUpdater(devices[0], updaterOptions)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -288,7 +294,14 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		fmt.Fprintln(os.Stderr, "CAUTION: Keep the printer connected to power and USB until this command finishes. An interruption can cause an incomplete update.")
-		result, err := orchestrator.Run(ctx, updater, updatePackage)
+		lastPercent := -1
+		result, err := orchestrator.Run(ctx, updater, updatePackage, func(progress transfer.Progress) {
+			percent := progress.BytesSent * 100 / progress.Total
+			if percent != lastPercent {
+				fmt.Fprintf(os.Stderr, "Progress: %s %d%% (%d/%d bytes)\n", progress.Component, percent, progress.BytesSent, progress.Total)
+				lastPercent = percent
+			}
+		})
 		if err != nil {
 			updater.Close()
 			fmt.Fprintln(os.Stderr, "error:", err)

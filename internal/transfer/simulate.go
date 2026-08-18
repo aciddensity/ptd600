@@ -54,7 +54,7 @@ func Simulate(ctx context.Context, descriptor, payload []byte, batchLength int) 
 	}
 	printer.reconstructed.Grow(len(payload))
 
-	result, err := Send(ctx, printer, descriptor, payload)
+	result, err := Send(ctx, printer, descriptor, payload, nil)
 	if err != nil {
 		return Simulation{}, fmt.Errorf("simulate transfer: %w", err)
 	}
@@ -167,4 +167,8 @@ func (p *simulatedPrinter) ReadStatus() ([]byte, error) {
 	status[18] = 1
 	binary.LittleEndian.PutUint32(status[24:28], uint32(requested))
 	return status, nil
+}
+
+func (p *simulatedPrinter) ReadCompletionStatus(context.Context) ([]byte, error) {
+	return p.ReadStatus()
 }

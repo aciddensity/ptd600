@@ -98,7 +98,7 @@ func Finalize(ctx context.Context, device FinalizeDevice, updatePackage updates.
 	return report, nil
 }
 
-func Run(ctx context.Context, device Device, updatePackage updates.Package) (Report, error) {
+func Run(ctx context.Context, device Device, updatePackage updates.Package, progress func(transfer.Progress)) (Report, error) {
 	report := Report{}
 	if err := ctx.Err(); err != nil {
 		return report, err
@@ -154,7 +154,7 @@ func Run(ctx context.Context, device Device, updatePackage updates.Package) (Rep
 		if !exists {
 			return report, fmt.Errorf("planned target %s has no loaded image", action.TargetCode)
 		}
-		result, err := transfer.Send(ctx, device, image.Descriptor, image.Payload)
+		result, err := transfer.Send(ctx, device, image.Descriptor, image.Payload, progress)
 		report.Transfers = append(report.Transfers, result)
 		if err != nil {
 			return report, fmt.Errorf("transfer %s: %w", action.Component, err)

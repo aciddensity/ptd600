@@ -14,7 +14,7 @@ The program can:
 
 ## Project status
 
-This software is experimental. The read-only operations and offline simulations have been tested with a PT-D600. The live update path has not yet been validated on physical hardware.
+This software is experimental. The read-only operations and offline simulations have been tested with a PT-D600. A physical PT-D600 successfully received and verified the `FP-MAIN` V1.04 update. The automatic final-status recovery is based on that captured session and deterministic tests, but it has not had a second physical-hardware test.
 
 The repository includes these Brother update packages:
 
@@ -127,6 +127,8 @@ The plan reports one of these decisions for each component:
 - `skip_downgrade`: The installed version is newer.
 - `install`, `review`, or `blocked`: The live updater refuses the package.
 
+The updater does not provide a forced downgrade or reinstall option. Do not use firmware downgrade as a protocol test. A downgrade needs a complete authentic PD3 image for the older version and can make the printer unusable.
+
 ## Offline transfer simulation
 
 Simulate the firmware transfer:
@@ -176,6 +178,7 @@ sudo ./ptd600 \
   -serial 000M6Z291871 \
   -confirm-update 000M6Z291871 \
   -timeout 2s \
+  -completion-timeout 2m \
   -reconnect-timeout 45s
 ```
 
@@ -187,10 +190,13 @@ sudo ./ptd600 \
   -serial 000M6Z291871 \
   -confirm-update 000M6Z291871 \
   -timeout 2s \
+  -completion-timeout 2m \
   -reconnect-timeout 45s
 ```
 
 Before a transfer, the updater checks the device identity, inventory, component, region suffix, version, and descriptor. It transfers only components with an `update` decision.
+
+The updater reports progress after each printer-requested batch is acknowledged. During final status recovery, it keeps the current interface claimed while the printer remains at the same USB address. If the printer disappears or changes address, the updater finds the same serial number and reads the queued completion status without sending a command. Use `-completion-timeout` to set the total recovery window.
 
 After all transfers succeed, the updater changes the printer mode and restarts the printer. It finds the printer by serial number and verifies each installed descriptor.
 

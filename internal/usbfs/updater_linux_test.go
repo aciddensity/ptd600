@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -17,19 +19,26 @@ import (
 )
 
 type scriptedConnection struct {
-	writes    []string
-	events    []string
-	input     []byte
-	zeroReads int
-	bulkCalls int
-	bulkSizes []int
-	readSizes []int
-	closed    bool
+	writes      []string
+	events      []string
+	input       []byte
+	zeroReads   int
+	bulkCalls   int
+	bulkSizes   []int
+	readSizes   []int
+	bulkErrors  []error
+	writeErrors []error
+	closed      bool
 }
 
 func (c *scriptedConnection) writeExact(data []byte, _ time.Duration) error {
 	c.writes = append(c.writes, string(data))
 	c.events = append(c.events, "write:"+string(data))
+	if len(c.writeErrors) > 0 {
+		err := c.writeErrors[0]
+		c.writeErrors = c.writeErrors[1:]
+		return err
+	}
 	return nil
 }
 
@@ -37,6 +46,11 @@ func (c *scriptedConnection) bulk(_ uint32, data []byte, _ time.Duration) (int, 
 	c.events = append(c.events, "read")
 	c.bulkCalls++
 	c.bulkSizes = append(c.bulkSizes, len(data))
+	if len(c.bulkErrors) > 0 {
+		err := c.bulkErrors[0]
+		c.bulkErrors = c.bulkErrors[1:]
+		return 0, err
+	}
 	if c.zeroReads > 0 {
 		c.zeroReads--
 		return 0, nil
@@ -101,6 +115,167 @@ func TestPendingStatusReadsWithoutWritingACommand(t *testing.T) {
 	}
 	if len(connection.writes) != 0 || !reflect.DeepEqual(connection.events, []string{"read"}) {
 		t.Fatalf("USB events = %q; expected one read and no writes", connection.events)
+	}
+}
+
+func TestCompletionStatusRecoversAfterUSBReenumeration(t *testing.T) {
+	oldDevice := Device{Serial: "test-serial", Bus: 3, Address: 16}
+	newDevice := Device{Serial: "test-serial", Bus: 3, Address: 17}
+	oldConnection := &scriptedConnection{bulkErrors: []error{syscall.ETIMEDOUT}}
+	want := updaterStatus(1)
+	newConnection := &scriptedConnection{input: want, readSizes: []int{32}}
+	findCalls := 0
+	updater := &Updater{
+		device:            oldDevice,
+		timeout:           time.Millisecond,
+		completionTimeout: time.Second,
+		pollInterval:      time.Millisecond,
+		connection:        oldConnection,
+		findDevices: func() ([]Device, error) {
+			findCalls++
+			if findCalls == 1 {
+				return nil, nil
+			}
+			return []Device{newDevice}, nil
+		},
+		openDevice: func(device Device) (protocolConnection, error) {
+			if device != newDevice {
+				t.Fatalf("opened device %+v; want %+v", device, newDevice)
+			}
+			return newConnection, nil
+		},
+	}
+
+	got, err := updater.ReadCompletionStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("completion status = %x; want %x", got, want)
+	}
+	if !oldConnection.closed || updater.device != newDevice || updater.connection != newConnection {
+		t.Fatalf("completion recovery state: oldClosed=%t device=%+v", oldConnection.closed, updater.device)
+	}
+	if len(newConnection.writes) != 0 || !reflect.DeepEqual(newConnection.events, []string{"read"}) {
+		t.Fatalf("new-device USB events = %q; expected one read and no writes", newConnection.events)
+	}
+}
+
+func TestCompletionStatusKeepsClaimWhileSameDeviceFinishes(t *testing.T) {
+	device := Device{Serial: "test-serial", Bus: 3, Address: 17}
+	want := updaterStatus(1)
+	connection := &scriptedConnection{
+		input:      want,
+		readSizes:  []int{32},
+		bulkErrors: []error{syscall.ETIMEDOUT},
+	}
+	updater := &Updater{
+		device:            device,
+		timeout:           time.Millisecond,
+		completionTimeout: time.Second,
+		pollInterval:      time.Millisecond,
+		connection:        connection,
+		findDevices:       func() ([]Device, error) { return []Device{device}, nil },
+	}
+
+	got, err := updater.ReadCompletionStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || connection.closed || connection.bulkCalls != 2 {
+		t.Fatalf("same-device completion: status=%x closed=%t reads=%d", got, connection.closed, connection.bulkCalls)
+	}
+}
+
+func TestCompletionStatusHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	connection := &scriptedConnection{}
+	updater := &Updater{connection: connection}
+
+	if _, err := updater.ReadCompletionStatus(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("completion error = %v; want context canceled", err)
+	}
+	if connection.bulkCalls != 0 {
+		t.Fatalf("completion performed %d reads after cancellation", connection.bulkCalls)
+	}
+}
+
+func TestCompletionStatusPreservesCancellationDuringRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	connection := &scriptedConnection{bulkErrors: []error{syscall.ETIMEDOUT}}
+	updater := &Updater{
+		device:            Device{Serial: "test-serial", Bus: 3, Address: 17},
+		timeout:           time.Millisecond,
+		completionTimeout: time.Second,
+		pollInterval:      time.Second,
+		connection:        connection,
+		findDevices: func() ([]Device, error) {
+			cancel()
+			return nil, syscall.EIO
+		},
+	}
+
+	_, err := updater.ReadCompletionStatus(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("completion error = %v; want context canceled", err)
+	}
+	if !strings.Contains(err.Error(), syscall.EIO.Error()) {
+		t.Fatalf("completion error = %v; want last transient error", err)
+	}
+	if connection.bulkCalls != 1 {
+		t.Fatalf("completion performed %d reads; want 1", connection.bulkCalls)
+	}
+}
+
+func TestChangeModeRecoversStaleConnectionBeforeRetry(t *testing.T) {
+	oldDevice := Device{Serial: "test-serial", Bus: 3, Address: 17}
+	newDevice := Device{Serial: "test-serial", Bus: 3, Address: 18}
+	oldConnection := &scriptedConnection{writeErrors: []error{syscall.ENODEV}}
+	newConnection := &scriptedConnection{input: updaterStatus(1), readSizes: []int{32}}
+	updater := &Updater{
+		device:            oldDevice,
+		timeout:           time.Millisecond,
+		completionTimeout: time.Second,
+		reconnectTimeout:  time.Second,
+		pollInterval:      time.Millisecond,
+		connection:        oldConnection,
+		findDevices:       func() ([]Device, error) { return []Device{newDevice}, nil },
+		openDevice:        func(Device) (protocolConnection, error) { return newConnection, nil },
+	}
+
+	if err := updater.ChangeMode(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !oldConnection.closed || updater.device != newDevice {
+		t.Fatalf("mode-change recovery state: oldClosed=%t device=%+v", oldConnection.closed, updater.device)
+	}
+	wantEvents := []string{"write:\x1biFM", "read"}
+	if !reflect.DeepEqual(newConnection.events, wantEvents) {
+		t.Fatalf("new-device events = %q; want %q", newConnection.events, wantEvents)
+	}
+}
+
+func TestChangeModePreservesCancellationDuringConnectionRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	connection := &scriptedConnection{writeErrors: []error{syscall.ENODEV}}
+	updater := &Updater{
+		device:           Device{Serial: "test-serial", Bus: 3, Address: 17},
+		reconnectTimeout: time.Second,
+		pollInterval:     time.Second,
+		connection:       connection,
+		findDevices: func() ([]Device, error) {
+			cancel()
+			return nil, syscall.EIO
+		},
+	}
+
+	err := updater.ChangeMode(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mode-change error = %v; want context canceled", err)
+	}
+	if !strings.Contains(err.Error(), syscall.ENODEV.Error()) || !strings.Contains(err.Error(), syscall.EIO.Error()) {
+		t.Fatalf("mode-change error = %v; want initial disconnect and last transient error", err)
 	}
 }
 
@@ -282,10 +457,11 @@ func TestUpdaterIssuesControlCommandsAndReleasesConnectionForRestart(t *testing.
 		readSizes: []int{32, 32, 64, 66, 32},
 	}
 	updater := &Updater{
-		device:           Device{Serial: "test-serial", Bus: 3, Address: 9},
-		timeout:          time.Second,
-		reconnectTimeout: time.Second,
-		connection:       connection,
+		device:            Device{Serial: "test-serial", Bus: 3, Address: 9},
+		timeout:           time.Second,
+		completionTimeout: time.Second,
+		reconnectTimeout:  time.Second,
+		connection:        connection,
 	}
 
 	if err := updater.Initialize(context.Background()); err != nil {
@@ -357,7 +533,7 @@ func TestUpdaterReconnectWaitsForDepartureAndSelectsSerial(t *testing.T) {
 
 func TestUpdaterRejectsModeChangeWithoutAcceptedStatus(t *testing.T) {
 	connection := &scriptedConnection{input: updaterStatus(0)}
-	updater := &Updater{timeout: time.Second, connection: connection}
+	updater := &Updater{timeout: time.Second, completionTimeout: time.Second, connection: connection}
 
 	if err := updater.ChangeMode(context.Background()); err == nil {
 		t.Fatal("expected the mode-change acknowledgement to be rejected")
@@ -368,14 +544,24 @@ func TestUpdaterRejectsModeChangeWithoutAcceptedStatus(t *testing.T) {
 }
 
 func TestNewUpdaterRequiresSafeReconnectInputs(t *testing.T) {
-	if _, err := NewUpdater(Device{}, time.Second, 30*time.Second); err == nil {
+	validOptions := UpdaterOptions{Timeout: time.Second, CompletionTimeout: time.Minute, ReconnectTimeout: 30 * time.Second}
+	if _, err := NewUpdater(Device{}, validOptions); err == nil {
 		t.Fatal("expected an error for a missing serial number")
 	}
 	device := Device{Serial: "test-serial"}
-	if _, err := NewUpdater(device, 0, 30*time.Second); err == nil {
+	options := validOptions
+	options.Timeout = 0
+	if _, err := NewUpdater(device, options); err == nil {
 		t.Fatal("expected an error for an invalid USB timeout")
 	}
-	if _, err := NewUpdater(device, time.Second, 0); err == nil {
+	options = validOptions
+	options.CompletionTimeout = 0
+	if _, err := NewUpdater(device, options); err == nil {
+		t.Fatal("expected an error for an invalid completion timeout")
+	}
+	options = validOptions
+	options.ReconnectTimeout = 0
+	if _, err := NewUpdater(device, options); err == nil {
 		t.Fatal("expected an error for an invalid reconnect timeout")
 	}
 }
