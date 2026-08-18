@@ -16,10 +16,12 @@ The program can:
 
 This software is experimental. The read-only operations and offline simulations have been tested with a PT-D600. A physical PT-D600 successfully received and verified the `FP-MAIN` V1.04 update. The automatic final-status recovery is based on that captured session and deterministic tests, but it has not had a second physical-hardware test.
 
-The repository includes these Brother update packages:
+Brother firmware packages are not included in this repository. Download these packages from the [official PT-D600 download page](https://support.brother.com/g/b/downloadlist.aspx?c=us&lang=en&os=10010&prod=d600eus):
 
-- `pfted600w104us.zip`: FP-MAIN firmware version `V0104ALL_USA`.
-- `pcted600w101us.zip`: FP-FONT and FP-COLOR version `V0101ALL_USA`.
+- Select **Firmware Update Tool** to get the FP-MAIN firmware package.
+- Select **Font Update Tool** to get the FP-FONT and FP-COLOR package.
+
+The Brother downloads are Windows executables. Run each executable with an archive tool to extract its ZIP package. The examples below use the package names from the tested United States releases.
 
 See [PT-D600 Firmware Update Protocol](docs/protocol.md) for the command sequence, byte layouts, and reverse-engineering evidence.
 
