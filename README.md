@@ -162,8 +162,8 @@ The printer must be in Transfer mode before an update. The updater cannot start 
 1. Turn the printer off.
 2. Disconnect the USB cable from the printer.
 3. Press and hold the **Preview** key.
-4. While you hold the **Preview** key, press and hold the **Power** key.
-5. When the printer starts in Transfer mode, release the keys.
+4. While you hold the **Preview** key, press and release the **Power** key.
+5. When the printer starts in Transfer mode, release the **Preview** key.
 6. Connect the USB cable.
 
 Brother specifies this procedure in its [PT-D600 firmware-update instructions](https://support.brother.com/g/b/sp/faqend.aspx?c=as_ot&faqid=faqp00100594_000&ftype3=100173&lang=en&prod=d600eas).
